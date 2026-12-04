@@ -1,0 +1,84 @@
+name: Sync upstream and deploy Worker
+
+on:
+  workflow_dispatch:
+  schedule:
+    - cron: "27 */6 * * *"
+
+permissions:
+  contents: write
+
+concurrency:
+  group: sink-upstream-sync-deploy
+  cancel-in-progress: false
+
+jobs:
+  sync-and-deploy:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: master
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Sync upstream master
+        id: sync
+        env:
+          UPSTREAM_SYNC_DEPLOY_KEY_B64: ${{ secrets.UPSTREAM_SYNC_DEPLOY_KEY_B64 }}
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git remote add upstream https://github.com/miantiao-me/Sink.git
+          git fetch upstream master
+
+          if git merge-base --is-ancestor upstream/master HEAD; then
+            echo "Fork master is already up to date with upstream/master."
+            echo "changed=false" >> "$GITHUB_OUTPUT"
+          else
+            git merge --no-edit upstream/master
+            if [ -n "${UPSTREAM_SYNC_DEPLOY_KEY_B64:-}" ]; then
+              key_file="$RUNNER_TEMP/upstream-sync-deploy-key"
+              trap 'rm -f "$key_file"' EXIT
+              umask 077
+              printf '%s' "$UPSTREAM_SYNC_DEPLOY_KEY_B64" | base64 --decode > "$key_file"
+              chmod 600 "$key_file"
+              git remote set-url origin "git@github.com:${GITHUB_REPOSITORY}.git"
+              export GIT_SSH_COMMAND="ssh -i $key_file -o IdentitiesOnly=yes -o StrictHostKeyChecking=accept-new"
+              git push origin "HEAD:master"
+            else
+              git remote set-url origin "https://x-access-token:${GH_TOKEN}@github.com/${GITHUB_REPOSITORY}.git"
+              git push origin "HEAD:master"
+            fi
+            echo "changed=true" >> "$GITHUB_OUTPUT"
+          fi
+
+      - uses: pnpm/action-setup@v4
+        if: steps.sync.outputs.changed == 'true' || github.event_name == 'workflow_dispatch'
+
+      - uses: actions/setup-node@v4
+        if: steps.sync.outputs.changed == 'true' || github.event_name == 'workflow_dispatch'
+        with:
+          node-version: 24
+          cache: pnpm
+
+      - name: Install dependencies and build
+        if: steps.sync.outputs.changed == 'true' || github.event_name == 'workflow_dispatch'
+        run: |
+          pnpm install --frozen-lockfile
+          pnpm build
+
+      - name: Deploy Sink Worker
+        if: steps.sync.outputs.changed == 'true' || github.event_name == 'workflow_dispatch'
+        env:
+          CLOUDFLARE_ACCOUNT_ID: d7d7c67ac1a53a3b6d365554a6fc4016
+          CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
+          DEPLOY_D1_DATABASE_ID: 19c66ece-46eb-4929-a853-ede260f5a206
+          DEPLOY_D1_DATABASE_NAME: sink
+          DEPLOY_KV_NAMESPACE_ID: ddaf60391327471087a3fa99f7b49036
+          DEPLOY_R2_BUCKET_NAME: sink
+          DEPLOY_ANALYTICS_DATASET: sink
+        run: pnpm deploy:worker
